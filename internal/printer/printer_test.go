@@ -16,6 +16,46 @@ type testcase struct {
 
 func TestPrinter(t *testing.T) {
 	for name, tc := range map[string]testcase{
+		"comment": {
+			Node: &ast.Node{
+				Node: &ast.Node_Comment{
+					Comment: &ast.Comment{
+						Text: "hello",
+					},
+				},
+			},
+			Expected: `# hello`,
+		},
+		"comment-multiline": {
+			Node: &ast.Node{
+				Node: &ast.Node_Comment{
+					Comment: &ast.Comment{
+						Text: "line1\nline2",
+					},
+				},
+			},
+			Expected: "# line1\n# line2",
+		},
+		"comment-multiline-indented": {
+			Node: &ast.Node{
+				Node: &ast.Node_FunctionDef{
+					FunctionDef: &ast.FunctionDef{
+						Name: "foo",
+						Args: &ast.Arguments{},
+						Body: []*ast.Node{
+							{
+								Node: &ast.Node_Comment{
+									Comment: &ast.Comment{
+										Text: "line1\nline2",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			Expected: "def foo():\n    # line1\n    # line2",
+		},
 		"assign": {
 			Node: &ast.Node{
 				Node: &ast.Node_Assign{
