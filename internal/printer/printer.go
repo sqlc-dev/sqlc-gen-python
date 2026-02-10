@@ -291,8 +291,23 @@ func (w *writer) printConstant(c *ast.Constant, indent int32) {
 }
 
 func (w *writer) printComment(c *ast.Comment, indent int32) {
-	w.print("# ")
-	w.print(c.Text)
+	text := strings.ReplaceAll(c.Text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	lines := strings.Split(text, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	for i, line := range lines {
+		if i > 0 {
+			w.print("\n")
+			w.printIndent(indent)
+		}
+		w.print("#")
+		if line != "" {
+			w.print(" ")
+			w.print(line)
+		}
+	}
 	w.print("\n")
 }
 
