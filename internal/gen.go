@@ -2,7 +2,6 @@ package python
 
 import (
 	"context"
-	json "encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -107,7 +106,7 @@ func (v QueryValue) RowNode(rowVar string) *pyast.Node {
 	}
 	for i, f := range v.Struct.Fields {
 		call.Keywords = append(call.Keywords, &pyast.Keyword{
-			Arg: f.Name,
+			Arg: poet.FieldName(f.Name),
 			Value: subscriptNode(
 				rowVar,
 				constantInt(i),
@@ -181,7 +180,64 @@ func (q Query) ArgDictNode() *pyast.Node {
 }
 
 func makePyType(req *plugin.GenerateRequest, col *plugin.Column) pyType {
-	typ := pyInnerType(req, col)
+	var conf Config
+	if len(req.PluginOptions) > 0 {
+		parsed, err := parseConfig(req.PluginOptions)
+		if err != nil {
+			log.Printf("failed to parse plugin options: %s", err)
+		} else {
+			conf = parsed
+		}
+	}
+
+	// Check for overrides
+	if len(conf.Overrides) > 0 {
+		if col.Table != nil {
+			tableName := col.Table.Name
+			if col.Table.Schema != "" && col.Table.Schema != req.Catalog.DefaultSchema {
+				tableName = col.Table.Schema + "." + tableName
+			}
+
+			// Look for a matching column override first
+			for _, override := range conf.Overrides {
+				overrideKey := tableName + "." + col.Name
+				if override.Column == overrideKey {
+					// Found a match, use the override
+					typeStr := override.PyType
+					if override.PyImport != "" && !strings.Contains(typeStr, ".") {
+						typeStr = override.PyImport + "." + override.PyType
+					}
+					return pyType{
+						InnerType: typeStr,
+						IsArray:   col.IsArray,
+						IsNull:    !col.NotNull,
+					}
+				}
+			}
+		}
+
+		// Then look for a matching db_type override
+		columnType := strings.ToLower(sdk.DataType(col.Type))
+		for _, override := range conf.Overrides {
+			if override.DbType == "" {
+				continue
+			}
+			if strings.EqualFold(override.DbType, columnType) {
+				typeStr := override.PyType
+				if override.PyImport != "" && !strings.Contains(typeStr, ".") {
+					typeStr = override.PyImport + "." + override.PyType
+				}
+				return pyType{
+					InnerType: typeStr,
+					IsArray:   col.IsArray,
+					IsNull:    !col.NotNull,
+				}
+			}
+		}
+	}
+
+	// No override found, use the standard type mapping
+	typ := pyInnerType(conf, req, col)
 	return pyType{
 		InnerType: typ,
 		IsArray:   col.IsArray,
@@ -189,10 +245,10 @@ func makePyType(req *plugin.GenerateRequest, col *plugin.Column) pyType {
 	}
 }
 
-func pyInnerType(req *plugin.GenerateRequest, col *plugin.Column) string {
+func pyInnerType(conf Config, req *plugin.GenerateRequest, col *plugin.Column) string {
 	switch req.Settings.Engine {
 	case "postgresql":
-		return postgresType(req, col)
+		return postgresType(conf, req, col)
 	default:
 		log.Println("unsupported engine type")
 		return "Any"
@@ -219,14 +275,14 @@ func methodName(name string) string {
 var pyIdentPattern = regexp.MustCompile("[^a-zA-Z0-9_]+")
 
 func pyEnumValueName(value string) string {
-	id := strings.Replace(value, "-", "_", -1)
-	id = strings.Replace(id, ":", "_", -1)
-	id = strings.Replace(id, "/", "_", -1)
+	id := strings.ReplaceAll(value, "-", "_")
+	id = strings.ReplaceAll(id, ":", "_")
+	id = strings.ReplaceAll(id, "/", "_")
 	id = pyIdentPattern.ReplaceAllString(id, "")
 	return strings.ToUpper(id)
 }
 
-func buildEnums(req *plugin.GenerateRequest) []Enum {
+func buildEnums(conf Config, req *plugin.GenerateRequest) []Enum {
 	var enums []Enum
 	for _, schema := range req.Catalog.Schemas {
 		if schema.Name == "pg_catalog" || schema.Name == "information_schema" {
@@ -234,10 +290,10 @@ func buildEnums(req *plugin.GenerateRequest) []Enum {
 		}
 		for _, enum := range schema.Enums {
 			var enumName string
-			if schema.Name == req.Catalog.DefaultSchema {
-				enumName = enum.Name
-			} else {
+			if conf.EmitSchemaNamePrefix && schema.Name != req.Catalog.DefaultSchema {
 				enumName = schema.Name + "_" + enum.Name
+			} else {
+				enumName = enum.Name
 			}
 			e := Enum{
 				Name:    modelName(enumName, req.Settings),
@@ -267,10 +323,10 @@ func buildModels(conf Config, req *plugin.GenerateRequest) []Struct {
 		}
 		for _, table := range schema.Tables {
 			var tableName string
-			if schema.Name == req.Catalog.DefaultSchema {
-				tableName = table.Rel.Name
-			} else {
+			if conf.EmitSchemaNamePrefix && schema.Name != req.Catalog.DefaultSchema {
 				tableName = schema.Name + "_" + table.Rel.Name
+			} else {
+				tableName = table.Rel.Name
 			}
 			structName := tableName
 			if !conf.EmitExactTableNames {
@@ -406,7 +462,7 @@ func buildQueries(conf Config, req *plugin.GenerateRequest, structs []Struct) ([
 			gq.Args = []QueryValue{{
 				Emit:   true,
 				Name:   "arg",
-				Struct: columnsToStruct(req, query.Name+"Params", cols),
+				Struct: columnsToStruct(req, modelName(query.Name+"Params", req.Settings), cols),
 			}}
 		} else {
 			args := make([]QueryValue, 0, len(query.Params))
@@ -461,7 +517,7 @@ func buildQueries(conf Config, req *plugin.GenerateRequest, structs []Struct) ([
 						Column: c,
 					})
 				}
-				gs = columnsToStruct(req, query.Name+"Row", columns)
+				gs = columnsToStruct(req, modelName(query.Name+"Row", req.Settings), columns)
 				emit = true
 			}
 			gq.Ret = QueryValue{
@@ -598,14 +654,110 @@ func pydanticNode(name string) *pyast.ClassDef {
 				},
 			},
 		},
+		Body: poet.Nodes(
+			&pyast.Assign{
+				Targets: []*pyast.Node{
+					{
+						Node: &pyast.Node_Name{
+							Name: &pyast.Name{Id: "model_config"},
+						},
+					},
+				},
+				Value: poet.Node(
+					&pyast.Call{
+						Func: &pyast.Node{
+							Node: &pyast.Node_Attribute{
+								Attribute: &pyast.Attribute{
+									Value: &pyast.Node{
+										Node: &pyast.Node_Name{
+											Name: &pyast.Name{
+												Id: "pydantic",
+											},
+										},
+									},
+									Attr: "ConfigDict",
+								},
+							},
+						},
+						Keywords: []*pyast.Keyword{
+							{
+								Arg:   "validate_by_alias",
+								Value: poet.Name("True"),
+							},
+							{
+								Arg:   "validate_by_name",
+								Value: poet.Name("True"),
+							},
+						},
+					},
+				),
+			},
+		),
 	}
 }
 
-func fieldNode(f Field) *pyast.Node {
+func fieldNode(f Field, emitPydanticModels bool) *pyast.Node {
+	if !poet.IsReserved(f.Name) {
+		return &pyast.Node{
+			Node: &pyast.Node_AnnAssign{
+				AnnAssign: &pyast.AnnAssign{
+					Target:     &pyast.Name{Id: f.Name},
+					Annotation: f.Type.Annotation(),
+					Comment:    f.Comment,
+				},
+			},
+		}
+	}
+
+	// At this point the field name is a reserved python keyword, so we need to
+	// update the field name to be a valid python identifier.
+	if emitPydanticModels {
+		// On Pydantic add `_` at the end of the field name to make it valid
+		// Also add a `= pydantic.Field(alias=...)` to the field to allow clean serde
+		return &pyast.Node{
+			Node: &pyast.Node_Assign{
+				Assign: &pyast.Assign{
+					Targets: poet.Nodes(
+						&pyast.AnnAssign{
+							Target:     &pyast.Name{Id: poet.FieldName(f.Name)},
+							Annotation: f.Type.Annotation(),
+							Comment:    f.Comment,
+						},
+					),
+					Value: poet.Node(
+						&pyast.Call{
+							Func: &pyast.Node{
+								Node: &pyast.Node_Attribute{
+									Attribute: &pyast.Attribute{
+										Value: &pyast.Node{
+											Node: &pyast.Node_Name{
+												Name: &pyast.Name{
+													Id: "pydantic",
+												},
+											},
+										},
+										Attr: "Field",
+									},
+								},
+							},
+							Keywords: []*pyast.Keyword{
+								{
+									Arg:   "alias",
+									Value: poet.Constant(f.Name),
+								},
+							},
+						},
+					),
+				},
+			},
+		}
+	}
+
+	// On dataclasses add `_` at the end of the field name to make it valid
 	return &pyast.Node{
 		Node: &pyast.Node_AnnAssign{
 			AnnAssign: &pyast.AnnAssign{
-				Target:     &pyast.Name{Id: f.Name},
+				Target:     &pyast.Name{Id: poet.FieldName(f.Name)},
 				Annotation: f.Type.Annotation(),
 				Comment:    f.Comment,
 			},
@@ -731,7 +883,7 @@ func buildModelsTree(ctx *pyTmplCtx, i *importer) *pyast.Node {
 			})
 		}
 		for _, f := range m.Fields {
-			def.Body = append(def.Body, fieldNode(f))
+			def.Body = append(def.Body, fieldNode(f, ctx.C.EmitPydanticModels))
 		}
 		mod.Body = append(mod.Body, &pyast.Node{
 			Node: &pyast.Node_ClassDef{
@@ -857,7 +1009,7 @@ func buildQueryTree(ctx *pyTmplCtx, i *importer, source string) *pyast.Node {
 					def = dataclassNode(arg.Struct.Name)
 				}
 				for _, f := range arg.Struct.Fields {
-					def.Body = append(def.Body, fieldNode(f))
+					def.Body = append(def.Body, fieldNode(f, ctx.C.EmitPydanticModels))
 				}
 				mod.Body = append(mod.Body, poet.Node(def))
 			}
@@ -870,7 +1022,7 @@ func buildQueryTree(ctx *pyTmplCtx, i *importer, source string) *pyast.Node {
 				def = dataclassNode(q.Ret.Struct.Name)
 			}
 			for _, f := range q.Ret.Struct.Fields {
-				def.Body = append(def.Body, fieldNode(f))
+				def.Body = append(def.Body, fieldNode(f, ctx.C.EmitPydanticModels))
 			}
 			mod.Body = append(mod.Body, poet.Node(def))
 		}
@@ -1082,14 +1234,12 @@ func HashComment(s string) string {
 }
 
 func Generate(_ context.Context, req *plugin.GenerateRequest) (*plugin.GenerateResponse, error) {
-	var conf Config
-	if len(req.PluginOptions) > 0 {
-		if err := json.Unmarshal(req.PluginOptions, &conf); err != nil {
-			return nil, err
-		}
+	conf, err := parseConfig(req.PluginOptions)
+	if err != nil {
+		return nil, err
 	}
 
-	enums := buildEnums(req)
+	enums := buildEnums(conf, req)
 	models := buildModels(conf, req)
 	queries, err := buildQueries(conf, req, models)
 	if err != nil {
