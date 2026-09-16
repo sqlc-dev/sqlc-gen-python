@@ -3,7 +3,7 @@ plugins:
   - name: py
     wasm:
       url: file://../../../../bin/sqlc-gen-python.wasm
-      sha256: "d6846ffad948181e611e883cedd2d2be66e091edc1273a0abc6c9da18399e0ca"
+      sha256: "35db40d0d3e1f8e62575e9954f2f83f29b65bb01ac245703899c672fd5dec208"
 sql:
   - schema: schema.sql
     queries: query.sql

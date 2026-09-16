@@ -49,10 +49,25 @@ func (t pyType) Annotation() *pyast.Node {
 	return ann
 }
 
+// typeNames returns InnerType plus the models.-stripped form.
+// Optional/List are flags on pyType, not wrappers in the name.
+func (t pyType) typeNames() []string {
+	if t.InnerType == "" {
+		return nil
+	}
+	names := []string{t.InnerType}
+	if bare := strings.TrimPrefix(t.InnerType, "models."); bare != t.InnerType {
+		names = append(names, bare)
+	}
+	return names
+}
+
 type Field struct {
 	Name    string
 	Type    pyType
 	Comment string
+	// Embed is the table model behind sqlc.embed; used only by omit_unused_structs.
+	Embed *Struct
 }
 
 type Struct struct {
@@ -67,6 +82,8 @@ type QueryValue struct {
 	Name   string
 	Struct *Struct
 	Typ    pyType
+	// Embed is the table model behind a single-column sqlc.embed return.
+	Embed *Struct
 }
 
 func (v QueryValue) Annotation() *pyast.Node {
@@ -321,7 +338,24 @@ type pyColumn struct {
 	*plugin.Column
 }
 
-func columnsToStruct(req *plugin.GenerateRequest, name string, columns []pyColumn) *Struct {
+func findEmbedModel(structs []Struct, embed *plugin.Identifier, defaultSchema string) *Struct {
+	if embed == nil {
+		return nil
+	}
+	embedSchema := defaultSchema
+	if embed.Schema != "" {
+		embedSchema = embed.Schema
+	}
+	for i := range structs {
+		s := &structs[i]
+		if embed.Name == s.Table.Name && embedSchema == s.Table.Schema {
+			return s
+		}
+	}
+	return nil
+}
+
+func columnsToStruct(req *plugin.GenerateRequest, name string, columns []pyColumn, structs []Struct) *Struct {
 	gs := Struct{
 		Name: name,
 	}
@@ -343,8 +377,9 @@ func columnsToStruct(req *plugin.GenerateRequest, name string, columns []pyColum
 			fieldName = fmt.Sprintf("%s_%d", fieldName, suffix)
 		}
 		gs.Fields = append(gs.Fields, Field{
-			Name: fieldName,
-			Type: makePyType(req, c.Column),
+			Name:  fieldName,
+			Type:  makePyType(req, c.Column),
+			Embed: findEmbedModel(structs, c.EmbedTable, req.Catalog.DefaultSchema),
 		})
 		seen[colName]++
 	}
@@ -406,7 +441,7 @@ func buildQueries(conf Config, req *plugin.GenerateRequest, structs []Struct) ([
 			gq.Args = []QueryValue{{
 				Emit:   true,
 				Name:   "arg",
-				Struct: columnsToStruct(req, query.Name+"Params", cols),
+				Struct: columnsToStruct(req, query.Name+"Params", cols, structs),
 			}}
 		} else {
 			args := make([]QueryValue, 0, len(query.Params))
@@ -422,8 +457,9 @@ func buildQueries(conf Config, req *plugin.GenerateRequest, structs []Struct) ([
 		if len(query.Columns) == 1 {
 			c := query.Columns[0]
 			gq.Ret = QueryValue{
-				Name: columnName(c, 0),
-				Typ:  makePyType(req, c),
+				Name:  columnName(c, 0),
+				Typ:   makePyType(req, c),
+				Embed: findEmbedModel(structs, c.EmbedTable, req.Catalog.DefaultSchema),
 			}
 		} else if len(query.Columns) > 1 {
 			var gs *Struct
@@ -461,7 +497,7 @@ func buildQueries(conf Config, req *plugin.GenerateRequest, structs []Struct) ([
 						Column: c,
 					})
 				}
-				gs = columnsToStruct(req, query.Name+"Row", columns)
+				gs = columnsToStruct(req, query.Name+"Row", columns, structs)
 				emit = true
 			}
 			gq.Ret = QueryValue{
@@ -1081,6 +1117,72 @@ func HashComment(s string) string {
 	return "# " + strings.ReplaceAll(s, "\n", "\n# ")
 }
 
+func filterUnusedStructs(enums []Enum, models []Struct, queries []Query) ([]Enum, []Struct) {
+	keepTypes := make(map[string]struct{})
+
+	keep := func(t string) {
+		keepTypes[t] = struct{}{}
+		if bare := strings.TrimPrefix(t, "models."); bare != t {
+			keepTypes[bare] = struct{}{}
+		}
+	}
+
+	keepPyType := func(t pyType) {
+		for _, name := range t.typeNames() {
+			keep(name)
+		}
+	}
+
+	var keepStruct func(*Struct)
+	keepStruct = func(s *Struct) {
+		if s == nil {
+			return
+		}
+		keep(s.Name)
+		for _, f := range s.Fields {
+			keepPyType(f.Type)
+			keepStruct(f.Embed)
+		}
+	}
+
+	keepValue := func(v QueryValue) {
+		if v.isEmpty() {
+			return
+		}
+		if v.IsStruct() {
+			keepStruct(v.Struct)
+		} else {
+			keepPyType(v.Typ)
+		}
+		keepStruct(v.Embed)
+	}
+
+	for _, query := range queries {
+		for _, arg := range query.Args {
+			keepValue(arg)
+		}
+		keepValue(query.Ret)
+	}
+
+	keepEnums := make([]Enum, 0, len(enums))
+	for _, enum := range enums {
+		_, keepBare := keepTypes[enum.Name]
+		_, keepQualified := keepTypes["models."+enum.Name]
+		if keepBare || keepQualified {
+			keepEnums = append(keepEnums, enum)
+		}
+	}
+
+	keepStructs := make([]Struct, 0, len(models))
+	for _, st := range models {
+		if _, ok := keepTypes[st.Name]; ok {
+			keepStructs = append(keepStructs, st)
+		}
+	}
+
+	return keepEnums, keepStructs
+}
+
 func Generate(_ context.Context, req *plugin.GenerateRequest) (*plugin.GenerateResponse, error) {
 	var conf Config
 	if len(req.PluginOptions) > 0 {
@@ -1094,6 +1196,10 @@ func Generate(_ context.Context, req *plugin.GenerateRequest) (*plugin.GenerateR
 	queries, err := buildQueries(conf, req, models)
 	if err != nil {
 		return nil, err
+	}
+
+	if conf.OmitUnusedStructs {
+		enums, models = filterUnusedStructs(enums, models, queries)
 	}
 
 	i := &importer{
