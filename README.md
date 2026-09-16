@@ -76,3 +76,9 @@ class Status(str, enum.Enum):
     OPEN = "op!en"
     CLOSED = "clo@sed"
 ```
+
+### Omit unused table and enum structs
+
+Option: `omit_unused_structs`
+
+If `true`, sqlc won't generate table and enum structs that aren't used in queries for a given package.
